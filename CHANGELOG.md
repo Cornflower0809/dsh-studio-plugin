@@ -1,0 +1,52 @@
+# Changelog
+
+本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，版本号使用语义化版本。
+
+## [0.4.0] - 2026-12-13
+
+### 新增
+- `/skill-show <名字> [--project]` 命令与面板「查看」按钮：显示作用域、启用状态、`SKILL.md` 路径、描述与正文（超过 4000 字符截断并标注总字节数）。
+- `/skill-import <来源> [--project] [--force]` 命令与面板「导入技能」卡片，支持三种来源：
+  - GitHub 仓库地址（`git clone --depth 1`，自动去掉 `/tree/`、`/blob/` 后缀）
+  - 单个 `.md` 文件（按 frontmatter `name` 落成 `<名字>/SKILL.md`）
+  - `.zip` / `.tar.gz` / `.tgz` / `.tar` 压缩包（优先系统 `tar`，失败回退 `Expand-Archive`）
+- 递归查找含 `SKILL.md` 的目录（最深 4 层），一个来源含多个技能时全部导入。
+- 技能名自动规整为 kebab-case；默认不覆盖同名技能，`force` 才覆盖。
+- 指令台补全池加入 `/skill-show`、`/skill-import`。
+
+### 测试
+- 集成测试由 23 项增至 38 项，新增查看、导入各来源、跳过与覆盖、错误路径等用例。
+
+## [0.3.0] - 2026-12-13
+
+### 新增
+- 侧边栏底部「工作台」按钮（`sidebar.footer.action`），窄栏仅显示图标。
+- 独立浮层界面（`shell.overlay`），Esc 与点击遮罩关闭。
+- 指令台：输入斜杠命令，命令名 / 技能名 / 仓库名 / 动作词带补全，`Tab` 接受、`Enter` 执行。
+- 仓库名输入框支持 datalist 补全（当前目录名与最近使用记录）。
+- 最近使用的仓库名记录到 `~/.dsh/studio-repos.json`。
+
+### 修复
+- 浮层遮罩未设置 `pointer-events` 导致点击穿透、界面不可操作。
+
+### 接口变更
+- `/git-sync create [仓库名]` 支持指定仓库名。
+
+## [0.2.0] - 2026-12-13
+
+### 修复
+- 工具与命令解析的工作目录错误地取到 profile 目录，现改用 `workingDirectory.ensure(agent)` 与会话实际工作区一致。
+- 缺少 git 身份时 `git commit` 失败（Author identity unknown）：缺失时写入仓库级 `user.name` / `user.email`，不改全局配置。
+
+### 改进
+- `studio_skills list` 返回版本标记，便于确认运行中的模块代。
+
+## [0.1.0] - 2026-12-13
+
+### 新增
+- 宿主插件：`studio_skills` 工具（list / disable / enable）与 `studio_git` 工具（status / init / push / pull / create）。
+- 斜杠命令：`/skills`、`/skill-on`、`/skill-off`、`/git-sync`、`/studio-state`。
+- 设置页「工作台」：技能开关列表与 GitHub 同步按钮。
+- 新会话自动 `git pull`（工作区存在 origin 时）。
+- 停用技能通过移动到同级 `.disabled/` 实现，恢复即移回。
+- 自动补 `.gitignore`。

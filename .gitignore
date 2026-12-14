@@ -1,0 +1,13 @@
+# dependencies
+node_modules/
+
+# build / packaging output other than the archived release
+dist/
+out/
+
+# logs / env / OS
+*.log
+.env
+.env.*
+.DS_Store
+Thumbs.db

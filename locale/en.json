@@ -1,0 +1,9 @@
+{
+  "meta": {
+    "title": "Studio",
+    "description": "Toggle skills on and off, and sync the current project to GitHub in one click."
+  },
+  "studio": {
+    "title": "Studio"
+  }
+}

@@ -1,0 +1,770 @@
+/**
+ * DSH Studio —— 宿主侧。
+ *
+ * 两块能力：
+ * 1. 技能开关：技能目录内 <root>/<name> 与 <root>/.disabled/<name> 之间移动，
+ *    让某个技能在该根目录下彻底不可见（注册表扫不到 SKILL.md 即视为不存在）。
+ * 2. GitHub 同步：本地 git 初始化、提交、推送；优先用 gh CLI 建仓，缺失时给出明确指引。
+ */
+
+import { execFile } from 'node:child_process'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { basename, join } from 'node:path'
+import { promisify } from 'node:util'
+
+const execFileAsync = promisify(execFile)
+
+const TRAY = '.disabled'
+const DSH_HOME = process.env.DSH_HOME || join(homedir(), '.dsh')
+const RECENT_FILE = join(DSH_HOME, 'studio-repos.json')
+
+/** 最近用过的仓库名，供界面与补全使用。 */
+function readRecentRepos() {
+  try {
+    const parsed = JSON.parse(readFileSync(RECENT_FILE, 'utf8'))
+    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string').slice(0, 20) : []
+  } catch {
+    return []
+  }
+}
+
+function rememberRepo(name) {
+  if (!name) return
+  try {
+    const next = [name, ...readRecentRepos().filter((x) => x !== name)].slice(0, 20)
+    writeFileSync(RECENT_FILE, JSON.stringify(next, null, 2), 'utf8')
+  } catch {
+    /* 记不住不影响主流程 */
+  }
+}
+
+/** 每个会话最近一次自动拉取的结果，供工具与界面展示。 */
+const lastPull = new Map()
+
+const text = (value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }]
+
+// ---------------------------------------------------------------- 技能根目录
+
+function skillRoots(cwd) {
+  const roots = [{ scope: 'global', root: join(DSH_HOME, 'skills') }]
+  if (cwd) roots.push({ scope: 'project', root: join(cwd, '.dsh', 'skills') })
+  return roots
+}
+
+function readSkillMeta(file) {
+  try {
+    const raw = readFileSync(file, 'utf8')
+    if (!raw.startsWith('---')) return undefined
+    const end = raw.indexOf('\n---', 3)
+    const fm = end > 0 ? raw.slice(3, end) : ''
+    const name = /^name:\s*(.+)$/m.exec(fm)?.[1]?.trim()
+    const description = /^description:\s*(.+)$/m.exec(fm)?.[1]?.trim()
+    return { name, description }
+  } catch {
+    return undefined
+  }
+}
+
+/** 收集一个根目录下的启用 / 停用技能。 */
+function scanRoot(root, scope) {
+  const enabled = []
+  const disabled = []
+  if (!existsSync(root)) return { scope, root, enabled, disabled }
+
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (!entry.isDirectory() || entry.name.startsWith('.')) continue
+    const dir = join(root, entry.name)
+    const file = join(dir, 'SKILL.md')
+    if (!existsSync(file)) continue
+    const meta = readSkillMeta(file) ?? {}
+    enabled.push({ name: meta.name ?? entry.name, description: meta.description ?? '', scope, dir })
+  }
+
+  const tray = join(root, TRAY)
+  if (existsSync(tray)) {
+    for (const entry of readdirSync(tray, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      const dir = join(tray, entry.name)
+      const file = join(dir, 'SKILL.md')
+      if (!existsSync(file)) continue
+      const meta = readSkillMeta(file) ?? {}
+      disabled.push({ name: meta.name ?? entry.name, description: meta.description ?? '', scope, dir })
+    }
+  }
+
+  return { scope, root, enabled, disabled }
+}
+
+function listSkills(cwd) {
+  const roots = skillRoots(cwd).map(({ root, scope }) => scanRoot(root, scope))
+  return { plugin: 'dsh-studio@0.4.0', cwd, roots }
+}
+
+function toggleSkill({ cwd, name, scope, enable }) {
+  if (!name) return { ok: false, error: '缺少技能名 name' }
+  const target = skillRoots(cwd).find((entry) => entry.scope === (scope ?? 'global'))
+  if (!target) return { ok: false, error: `未知作用域：${scope}` }
+
+  const snapshot = scanRoot(target.root, target.scope)
+  const pool = enable ? snapshot.disabled : snapshot.enabled
+  const hit = pool.find((entry) => entry.name === name || basename(entry.dir) === name)
+  if (!hit) {
+    return { ok: false, error: `在 ${target.scope} 作用域的${enable ? '停用区' : '启用列表'}里找不到技能 "${name}"` }
+  }
+
+  const tray = join(target.root, TRAY)
+  const back = join(target.root, basename(hit.dir))
+  try {
+    if (enable) {
+      if (existsSync(back)) return { ok: false, error: `目标已存在：${back}` }
+      renameSync(hit.dir, back)
+      return { ok: true, action: 'enabled', name: hit.name, path: back }
+    }
+    mkdirSync(tray, { recursive: true })
+    const into = join(tray, basename(hit.dir))
+    if (existsSync(into)) return { ok: false, error: `停用区已存在同名目录：${into}` }
+    renameSync(hit.dir, into)
+    return { ok: true, action: 'disabled', name: hit.name, path: into }
+  } catch (error) {
+    return { ok: false, error: String(error?.message ?? error) }
+  }
+}
+
+// ---------------------------------------------------------------- git
+
+async function git(cwd, args) {
+  const { stdout } = await execFileAsync('git', args, {
+    cwd,
+    windowsHide: true,
+    maxBuffer: 32 * 1024 * 1024,
+  })
+  return stdout.trim()
+}
+
+const isRepo = (cwd) => existsSync(join(cwd, '.git'))
+
+async function remoteUrl(cwd) {
+  try {
+    return await git(cwd, ['remote', 'get-url', 'origin'])
+  } catch {
+    return ''
+  }
+}
+
+const GITIGNORE = `# --- dsh-studio 默认忽略 ---
+node_modules/
+dist/
+build/
+out/
+.DS_Store
+Thumbs.db
+*.log
+.env
+.env.*
+!.env.example
+__pycache__/
+*.pyc
+.venv/
+venv/
+target/
+.cache/
+`
+
+async function ensureRepo(cwd) {
+  if (isRepo(cwd)) return false
+  await git(cwd, ['init'])
+  await git(cwd, ['branch', '-M', 'main'])
+  return true
+}
+
+async function ensureGitignore(cwd) {
+  const file = join(cwd, '.gitignore')
+  if (existsSync(file)) return false
+  writeFileSync(file, GITIGNORE, 'utf8')
+  return true
+}
+
+/**
+ * 很多人没配全局 git 身份，第一次 commit 会以 "Author identity unknown" 失败。
+ * 这里只在缺失时写入仓库级身份（不动全局配置），并如实报告。
+ */
+async function ensureIdentity(cwd) {
+  const read = async (key) => {
+    try {
+      return await git(cwd, ['config', key])
+    } catch {
+      return ''
+    }
+  }
+  const email = await read('user.email')
+  const name = await read('user.name')
+  if (email && name) return false
+
+  if (!name) await git(cwd, ['config', 'user.name', 'DSH Studio']).catch(() => {})
+  if (!email) await git(cwd, ['config', 'user.email', 'dsh-studio@localhost']).catch(() => {})
+  return true
+}
+
+async function status(cwd) {
+  const repo = isRepo(cwd)
+  if (!repo) return { ok: true, repo: false, cwd, hint: '尚未初始化 git，可用 action=init 或 create 开始' }
+
+  const [branch, remote, porcelain] = await Promise.all([
+    git(cwd, ['rev-parse', '--abbrev-ref', 'HEAD']).catch(() => '(空仓库)'),
+    remoteUrl(cwd),
+    git(cwd, ['status', '--porcelain']).catch(() => ''),
+  ])
+  const dirty = porcelain ? porcelain.split('\n').filter(Boolean).length : 0
+
+  let ahead = 0
+  let behind = 0
+  if (remote) {
+    try {
+      const counts = await git(cwd, ['rev-list', '--left-right', '--count', 'origin/HEAD...HEAD'])
+      const [left, right] = counts.split(/\s+/).map(Number)
+      behind = Number.isFinite(left) ? left : 0
+      ahead = Number.isFinite(right) ? right : 0
+    } catch {
+      /* origin/HEAD 可能尚不存在 */
+    }
+  }
+
+  return { ok: true, repo: true, cwd, branch, remote, dirty, ahead, behind }
+}
+
+async function push(cwd, message) {
+  const created = await ensureRepo(cwd)
+  await ensureGitignore(cwd)
+  await git(cwd, ['add', '-A'])
+
+  const staged = await git(cwd, ['diff', '--cached', '--name-only']).catch(() => '')
+  const identityApplied = await ensureIdentity(cwd)
+  let committed = false
+  if (staged) {
+    await git(cwd, ['commit', '-m', message || `chore: sync ${new Date().toISOString()}`])
+    committed = true
+  }
+
+  const remote = await remoteUrl(cwd)
+  if (!remote) {
+    return {
+      ok: false,
+      created,
+      committed,
+      identityApplied,
+      error: '没有 origin 远程仓库。先执行 action=create 建仓，或手动 git remote add origin <url>',
+    }
+  }
+  const out = await git(cwd, ['push', '-u', 'origin', 'HEAD'])
+  return { ok: true, created, committed, identityApplied, remote, output: out }
+}
+
+async function pull(cwd) {
+  if (!isRepo(cwd)) return { ok: false, error: '不是 git 仓库' }
+  const remote = await remoteUrl(cwd)
+  if (!remote) return { ok: false, error: '没有 origin 远程仓库' }
+  const out = await git(cwd, ['pull', '--ff-only'])
+  return { ok: true, remote, output: out }
+}
+
+async function ghAvailable() {
+  try {
+    await execFileAsync('gh', ['--version'], { windowsHide: true })
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function createRepo(cwd, { name, visibility }) {
+  await ensureRepo(cwd)
+  await ensureGitignore(cwd)
+  await git(cwd, ['add', '-A'])
+  const staged = await git(cwd, ['diff', '--cached', '--name-only']).catch(() => '')
+  await ensureIdentity(cwd)
+  if (staged) await git(cwd, ['commit', '-m', 'chore: initial commit'])
+
+  if (!(await ghAvailable())) {
+    return {
+      ok: false,
+      error:
+        '未检测到 GitHub CLI（gh）。两种做法：\n' +
+        '1) 安装 gh 后执行 gh auth login（推荐，一条命令建仓并推送）\n' +
+        '2) 在 GitHub 网页手动建空仓库，再执行 git remote add origin <url> 然后用 action=push',
+    }
+  }
+
+  const target = name || basename(cwd)
+  const args = ['repo', 'create', target, '--source', '.', '--remote', 'origin', '--push']
+  args.push(visibility === 'public' ? '--public' : '--private')
+
+  try {
+    const out = await git(cwd, ['--version']).then(() => execFileAsync('gh', args, { cwd, windowsHide: true }))
+    rememberRepo(target)
+    return { ok: true, repo: target, output: out.stdout.trim() }
+  } catch (error) {
+    return { ok: false, error: String(error?.stderr || error?.message || error) }
+  }
+}
+
+// ---------------------------------------------------------------- 查看与导入
+
+/** 把任意字符串规整成合法的 kebab-case 技能名。 */
+function sanitizeName(raw) {
+  return String(raw ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+}
+
+/** 递归找出所有含 SKILL.md 的目录；命中即不再向下。 */
+function findSkillDirs(root, maxDepth = 4) {
+  const found = []
+  const walk = (dir, depth) => {
+    if (existsSync(join(dir, 'SKILL.md'))) {
+      found.push(dir)
+      return
+    }
+    if (depth >= maxDepth) return
+    let entries
+    try {
+      entries = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue
+      if (entry.name === 'node_modules' || entry.name.startsWith('.')) continue
+      walk(join(dir, entry.name), depth + 1)
+    }
+  }
+  walk(root, 0)
+  return found
+}
+
+/** 查看一个技能：元信息 + 正文。 */
+function viewSkill({ cwd, name, scope }) {
+  if (!name) return { ok: false, error: '缺少技能名' }
+  for (const { root, scope: current } of skillRoots(cwd)) {
+    if (scope && current !== scope) continue
+    const snapshot = scanRoot(root, current)
+    const hit = snapshot.enabled.find((s) => s.name === name || basename(s.dir) === name)
+      ?? snapshot.disabled.find((s) => s.name === name || basename(s.dir) === name)
+    if (!hit) continue
+    const file = join(hit.dir, 'SKILL.md')
+    let raw = ''
+    try {
+      raw = readFileSync(file, 'utf8')
+    } catch {
+      /* 读不到就只返回元信息 */
+    }
+    return {
+      ok: true,
+      name: hit.name,
+      scope: current,
+      enabled: snapshot.enabled.includes(hit),
+      root,
+      path: file,
+      description: hit.description,
+      bytes: raw.length,
+      truncated: raw.length > 4000,
+      content: raw.slice(0, 4000),
+    }
+  }
+  return { ok: false, error: `找不到技能 "${name}"（可用 studio_skills list 查看）` }
+}
+
+function detectSourceKind(source) {
+  if (/^(https?:\/\/|git@)/i.test(source)) return 'repo'
+  if (/\.(zip|tgz|tar|tar\.gz)$/i.test(source)) return 'archive'
+  return 'path'
+}
+
+/** 去掉 GitHub 网页 URL 的 /tree/、/blob/ 尾巴，得到可 clone 的仓库地址。 */
+function normalizeRepoUrl(input) {
+  let url = String(input).trim()
+  for (const marker of ['/tree/', '/blob/']) {
+    const index = url.indexOf(marker)
+    if (index > 0) url = url.slice(0, index)
+  }
+  return url.replace(/\/+$/, '')
+}
+
+/** 解压 zip / tar.gz：优先用系统 tar（Windows 自带 bsdtar），失败再退回 Expand-Archive。 */
+async function extractArchive(file, dest) {
+  try {
+    await execFileAsync('tar', ['-xf', file, '-C', dest], { windowsHide: true, maxBuffer: 32 * 1024 * 1024 })
+    return 'tar'
+  } catch (error) {
+    if (/\.zip$/i.test(file)) {
+      const quoted = file.replace(/'/g, "''")
+      const target = dest.replace(/'/g, "''")
+      await execFileAsync(
+        'powershell',
+        ['-NoProfile', '-NonInteractive', '-Command', `Expand-Archive -LiteralPath '${quoted}' -DestinationPath '${target}' -Force`],
+        { windowsHide: true, maxBuffer: 32 * 1024 * 1024 },
+      )
+      return 'expand-archive'
+    }
+    throw error
+  }
+}
+
+/**
+ * 从三种来源导入技能：GitHub 仓库地址、单个 SKILL.md 文件、zip/tar.gz 压缩包。
+ * 落点由 scope 决定（global / project），已存在同名技能默认不覆盖。
+ */
+async function importSkill({ cwd, source, scope = 'global', name, force = false }) {
+  if (!source) return { ok: false, error: '缺少来源：GitHub 网址、SKILL.md 路径或压缩包路径' }
+  const target = skillRoots(cwd).find((entry) => entry.scope === scope)
+  if (!target) return { ok: false, error: `未知作用域：${scope}` }
+
+  const kind = detectSourceKind(source)
+  let staging = null
+  let cleanup = () => {}
+
+  try {
+    if (kind === 'repo') {
+      staging = mkdtempSync(join(tmpdir(), 'dsh-studio-import-'))
+      cleanup = () => rmSync(staging, { recursive: true, force: true })
+      await execFileAsync('git', ['clone', '--depth', '1', normalizeRepoUrl(source), staging], {
+        windowsHide: true,
+        maxBuffer: 32 * 1024 * 1024,
+      })
+    } else if (kind === 'archive') {
+      if (!existsSync(source)) return { ok: false, error: `文件不存在：${source}` }
+      staging = mkdtempSync(join(tmpdir(), 'dsh-studio-import-'))
+      cleanup = () => rmSync(staging, { recursive: true, force: true })
+      await extractArchive(source, staging)
+    } else {
+      if (!existsSync(source)) return { ok: false, error: `路径不存在：${source}` }
+
+      if (statSync(source).isFile()) {
+        if (!/\.md$/i.test(source)) return { ok: false, error: '单文件导入只支持 .md' }
+        const meta = readSkillMeta(source) ?? {}
+        const chosen = sanitizeName(name || meta.name || basename(source, '.md'))
+        if (!chosen) return { ok: false, error: '无法确定技能名，请用 name 指定' }
+        const dest = join(target.root, chosen)
+        if (existsSync(dest) && !force) return { ok: false, error: `已存在同名技能：${chosen}（加 force 覆盖）` }
+        if (existsSync(dest)) rmSync(dest, { recursive: true, force: true })
+        mkdirSync(dest, { recursive: true })
+        cpSync(source, join(dest, 'SKILL.md'))
+        return { ok: true, kind: 'file', imported: [chosen], skipped: [], root: target.root }
+      }
+      staging = source
+    }
+
+    mkdirSync(target.root, { recursive: true })
+    const dirs = findSkillDirs(staging)
+    if (dirs.length === 0) {
+      return { ok: false, error: '来源里没有找到 SKILL.md' }
+    }
+
+    const imported = []
+    const skipped = []
+    for (const dir of dirs) {
+      const meta = readSkillMeta(join(dir, 'SKILL.md')) ?? {}
+      const raw = dirs.length === 1 && name ? name : (meta.name || basename(dir))
+      const chosen = sanitizeName(raw)
+      if (!chosen) {
+        skipped.push({ dir, reason: '名字无法规整为 kebab-case' })
+        continue
+      }
+      const dest = join(target.root, chosen)
+      if (existsSync(dest) && !force) {
+        skipped.push({ name: chosen, reason: '已存在同名技能' })
+        continue
+      }
+      if (existsSync(dest)) rmSync(dest, { recursive: true, force: true })
+      cpSync(dir, dest, { recursive: true })
+      imported.push(chosen)
+    }
+
+    return { ok: imported.length > 0, kind, root: target.root, imported, skipped }
+  } catch (error) {
+    return { ok: false, error: String(error?.stderr || error?.message || error) }
+  } finally {
+    try {
+      cleanup()
+    } catch {
+      /* 清理失败不影响结果 */
+    }
+  }
+}
+
+// ---------------------------------------------------------------- 会话工作目录
+
+async function resolveCwd(ctx, agent) {
+  const wd = ctx.get('workingDirectory')
+  try {
+    if (wd?.ensure && agent) return await wd.ensure(agent)
+  } catch {
+    /* ensure 失败时继续回退 */
+  }
+  try {
+    if (wd?.get && agent) {
+      const value = wd.get(agent)
+      if (typeof value === 'string' && value) return value
+    }
+  } catch {
+    /* get 需要 Session 而非 Agent */
+  }
+  try {
+    if (wd?.defaultDirectory) return wd.defaultDirectory
+  } catch {
+    /* 服务不可用时回退 */
+  }
+  return process.cwd()
+}
+
+// ---------------------------------------------------------------- 插件主体
+
+export const inject = ['tools']
+
+export function apply(ctx) {
+  const tools = ctx.tools
+
+  tools.register({
+    name: 'studio_skills',
+    description:
+      '管理技能。action=list 列出；view 查看内容；disable/enable 开关；import 从 GitHub 仓库地址、SKILL.md 文件或 zip/tar.gz 压缩包导入。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'view', 'disable', 'enable', 'import'] },
+        name: { type: 'string', description: '技能名（SKILL.md 的 name 或目录名）' },
+        scope: { type: 'string', enum: ['global', 'project'], description: '默认 global' },
+        source: { type: 'string', description: 'import 的来源：GitHub 网址 / .md 路径 / 压缩包路径' },
+        force: { type: 'boolean', description: 'import 时覆盖同名技能' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object' },
+      render: (_args, value) => text(value),
+    },
+    async execute(args, exec) {
+      const action = args?.action
+      const cwd = await resolveCwd(ctx, exec.agent)
+      if (action === 'list') return listSkills(cwd)
+      if (action === 'view') return viewSkill({ cwd, name: args?.name, scope: args?.scope })
+      if (action === 'import') {
+        return importSkill({
+          cwd,
+          source: String(args?.source ?? '').replace(/^["']|["']$/g, ''),
+          scope: args?.scope ?? 'global',
+          name: args?.name,
+          force: args?.force === true,
+        })
+      }
+      if (action === 'disable' || action === 'enable') {
+        return toggleSkill({ cwd, name: args?.name, scope: args?.scope, enable: action === 'enable' })
+      }
+      return { ok: false, error: `未知 action：${action}` }
+    },
+  })
+
+  tools.register({
+    name: 'studio_git',
+    description:
+      '把项目同步到 GitHub。action=status 查看仓库状态；action=push 提交并推送；action=pull 拉取；action=create 用 gh 新建远程仓库并推送。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['status', 'push', 'pull', 'create', 'init'] },
+        message: { type: 'string', description: '提交信息，push 时可用' },
+        name: { type: 'string', description: 'create 时的仓库名，默认取目录名' },
+        visibility: { type: 'string', enum: ['private', 'public'], description: '默认 private' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object' },
+      render: (_args, value) => text(value),
+    },
+    async execute(args, exec) {
+      const cwd = await resolveCwd(ctx, exec.agent)
+      const action = args?.action
+      try {
+        if (action === 'status') return await status(cwd)
+        if (action === 'init') return { ok: true, created: await ensureRepo(cwd), cwd }
+        if (action === 'push') return await push(cwd, args?.message)
+        if (action === 'pull') return await pull(cwd)
+        if (action === 'create') return await createRepo(cwd, { name: args?.name, visibility: args?.visibility })
+        return { ok: false, error: `未知 action：${action}` }
+      } catch (error) {
+        return { ok: false, error: String(error?.stderr || error?.message || error) }
+      }
+    },
+  })
+
+  // ------------------------------------------------------------ 斜杠命令
+
+  const commands = ctx.get('commands')
+  if (commands) {
+    commands.register({
+      name: 'skills',
+      description: '列出当前项目与全局的技能开关状态',
+      handler: async (invocation) => {
+        const cwd = await resolveCwd(ctx, invocation.agent)
+        const data = listSkills(cwd)
+        const lines = []
+        for (const root of data.roots) {
+          lines.push(`【${root.scope}】${root.root}`)
+          lines.push(`  已启用 ${root.enabled.length}：${root.enabled.map((s) => s.name).join(', ') || '（无）'}`)
+          lines.push(`  已停用 ${root.disabled.length}：${root.disabled.map((s) => s.name).join(', ') || '（无）'}`)
+        }
+        return { kind: 'success', text: lines.join('\n') }
+      },
+    })
+
+    commands.register({
+      name: 'skill-show',
+      description: '查看一个技能：元信息、路径与正文',
+      input: { hint: '<技能名> [--project]' },
+      handler: async (invocation) => {
+        const parts = String(invocation.rawInput ?? '').trim().split(/\s+/).filter(Boolean)
+        const scope = parts.includes('--project') ? 'project' : undefined
+        const target = parts.find((part) => !part.startsWith('--'))
+        if (!target) return { kind: 'error', text: '用法：/skill-show <技能名> [--project]' }
+        const cwd = await resolveCwd(ctx, invocation.agent)
+        const result = viewSkill({ cwd, name: target, scope })
+        if (!result.ok) return { kind: 'error', text: result.error }
+        const head = [
+          `技能：${result.name}（${result.scope === 'project' ? '项目' : '全局'}，${result.enabled ? '已启用' : '已停用'}）`,
+          `路径：${result.path}`,
+          `描述：${result.description || '（无）'}`,
+          '---',
+        ].join('\n')
+        return {
+          kind: 'success',
+          text: head + '\n' + result.content + (result.truncated ? '\n…（已截断，共 ' + result.bytes + ' 字节）' : ''),
+        }
+      },
+    })
+
+    commands.register({
+      name: 'skill-import',
+      description: '从 GitHub 地址、SKILL.md 文件或压缩包导入技能',
+      input: { hint: '<网址或路径> [--project] [--force]' },
+      handler: async (invocation) => {
+        const raw = String(invocation.rawInput ?? '').trim()
+        const tokens = []
+        const pattern = /"([^"]*)"|'([^']*)'|(\S+)/g
+        let match
+        while ((match = pattern.exec(raw)) !== null) tokens.push(match[1] ?? match[2] ?? match[3])
+        const flags = tokens.filter((token) => token.startsWith('--'))
+        const source = tokens.find((token) => !token.startsWith('--'))
+        if (!source) {
+          return { kind: 'error', text: '用法：/skill-import <GitHub 网址 | .md 路径 | 压缩包路径> [--project] [--force]' }
+        }
+        const cwd = await resolveCwd(ctx, invocation.agent)
+        const result = await importSkill({
+          cwd,
+          source,
+          scope: flags.includes('--project') ? 'project' : 'global',
+          force: flags.includes('--force'),
+        })
+        if (!result.ok) return { kind: 'error', text: result.error }
+        const lines = [`已导入到 ${result.root}`]
+        if (result.imported.length) lines.push('新增：' + result.imported.join(', '))
+        for (const item of result.skipped ?? []) {
+          lines.push(`跳过：${item.name ?? item.dir} — ${item.reason}`)
+        }
+        return { kind: 'success', text: lines.join('\n') }
+      },
+    })
+
+    commands.register({
+      name: 'studio-state',
+      description: '机器可读的工作台状态（JSON）：技能目录 + git 状态，供界面刷新',
+      handler: async (invocation) => {
+        const cwd = await resolveCwd(ctx, invocation.agent)
+        let gitState
+        try {
+          gitState = await status(cwd)
+        } catch (error) {
+          gitState = { ok: false, error: String(error?.message ?? error) }
+        }
+        return {
+          kind: 'success',
+          text: JSON.stringify({ skills: listSkills(cwd), git: gitState, recentRepos: readRecentRepos() }),
+        }
+      },
+    })
+
+    for (const [name, enable] of [['skill-on', true], ['skill-off', false]]) {
+      commands.register({
+        name,
+        description: `${enable ? '启用' : '停用'}一个技能，可加 --project 指定当前项目作用域`,
+        input: { hint: '<技能名> [--project]' },
+        handler: async (invocation) => {
+          const parts = String(invocation.rawInput ?? '').trim().split(/\s+/).filter(Boolean)
+          const scope = parts.includes('--project') ? 'project' : 'global'
+          const target = parts.find((p) => !p.startsWith('--'))
+          if (!target) return { kind: 'error', text: '用法：/' + name + ' <技能名> [--project]' }
+          const cwd = await resolveCwd(ctx, invocation.agent)
+          const result = toggleSkill({ cwd, name: target, scope, enable })
+          return result.ok
+            ? { kind: 'success', text: `${enable ? '已启用' : '已停用'} ${result.name}（${scope}）` }
+            : { kind: 'error', text: result.error }
+        },
+      })
+    }
+
+    commands.register({
+      name: 'git-sync',
+      description: '查看仓库状态，或 push / pull / create 同步到 GitHub',
+      input: { hint: '[status|push|pull|create] [仓库名]' },
+      handler: async (invocation) => {
+        const tokens = String(invocation.rawInput ?? '').trim().split(/\s+/).filter(Boolean)
+        const action = tokens[0] || 'status'
+        const repoName = tokens[1]
+        const cwd = await resolveCwd(ctx, invocation.agent)
+        try {
+          const result =
+            action === 'push'
+              ? await push(cwd)
+              : action === 'pull'
+                ? await pull(cwd)
+                : action === 'create'
+                  ? await createRepo(cwd, { name: repoName })
+                  : await status(cwd)
+          return result.ok
+            ? { kind: 'success', text: JSON.stringify(result, null, 2) }
+            : { kind: 'error', text: result.error ?? '同步失败' }
+        } catch (error) {
+          return { kind: 'error', text: String(error?.message ?? error) }
+        }
+      },
+    })
+  }
+
+  // ------------------------------------------------------------ 新会话自动拉取
+
+  ctx.on('agent/created', async (payload) => {
+    try {
+      const agent = payload?.agent
+      if (!agent) return
+      const cwd = await resolveCwd(ctx, agent)
+      if (!isRepo(cwd)) return
+      const remote = await remoteUrl(cwd)
+      if (!remote) return
+      const output = await git(cwd, ['pull', '--ff-only'])
+      lastPull.set(agent.id, { at: new Date().toISOString(), ok: true, cwd, output })
+    } catch (error) {
+      try {
+        lastPull.set(payload?.agent?.id ?? 'unknown', {
+          at: new Date().toISOString(),
+          ok: false,
+          error: String(error?.message ?? error),
+        })
+      } catch {
+        /* 监听器绝不能抛，否则会话创建失败 */
+      }
+    }
+  })
+}
