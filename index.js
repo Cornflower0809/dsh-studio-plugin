@@ -10,7 +10,7 @@
 import { execFile } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
@@ -18,6 +18,7 @@ const execFileAsync = promisify(execFile)
 const TRAY = '.disabled'
 const DSH_HOME = process.env.DSH_HOME || join(homedir(), '.dsh')
 const RECENT_FILE = join(DSH_HOME, 'studio-repos.json')
+const SESSION_STATE_FILE = join(DSH_HOME, 'studio-session-skills.json')
 
 /** 最近用过的仓库名，供界面与补全使用。 */
 function readRecentRepos() {
@@ -36,6 +37,41 @@ function rememberRepo(name) {
     writeFileSync(RECENT_FILE, JSON.stringify(next, null, 2), 'utf8')
   } catch {
     /* 记不住不影响主流程 */
+  }
+}
+
+// ---------------------------------------------------------------- 按会话的覆盖状态
+
+function readSessionStore() {
+  try {
+    const parsed = JSON.parse(readFileSync(SESSION_STATE_FILE, 'utf8'))
+    if (parsed && typeof parsed === 'object' && parsed.sessions && typeof parsed.sessions === 'object') return parsed
+  } catch {
+    /* 首次使用或文件损坏时从空表开始 */
+  }
+  return { version: 1, sessions: {} }
+}
+
+function sessionSkillOverrides(sessionId) {
+  if (!sessionId) return {}
+  const value = readSessionStore().sessions[sessionId]
+  return value && typeof value === 'object' ? { ...value } : {}
+}
+
+function setSessionSkillOverride(sessionId, name, value) {
+  if (!sessionId || !name) return false
+  const store = readSessionStore()
+  const next = { ...(store.sessions[sessionId] ?? {}) }
+  if (value === null || value === undefined) delete next[name]
+  else next[name] = value
+  if (Object.keys(next).length === 0) delete store.sessions[sessionId]
+  else store.sessions[sessionId] = next
+  try {
+    mkdirSync(dirname(SESSION_STATE_FILE), { recursive: true })
+    writeFileSync(SESSION_STATE_FILE, JSON.stringify(store, null, 2), 'utf8')
+    return true
+  } catch {
+    return false
   }
 }
 
@@ -96,9 +132,109 @@ function scanRoot(root, scope) {
   return { scope, root, enabled, disabled }
 }
 
-function listSkills(cwd) {
-  const roots = skillRoots(cwd).map(({ root, scope }) => scanRoot(root, scope))
-  return { plugin: 'dsh-studio@0.5.0', cwd, roots }
+function listSkills(cwd, sessionId) {
+  const overrides = sessionId ? sessionSkillOverrides(sessionId) : {}
+  const snapshots = skillRoots(cwd).map(({ root, scope }) => scanRoot(root, scope))
+  const enabledNames = new Set()
+  for (const snapshot of snapshots) for (const entry of snapshot.enabled) enabledNames.add(entry.name)
+
+  const annotate = (entry, directoryEnabled) => {
+    const override = overrides[entry.name]
+    const effective = override === 'on' ? true : override === 'off' ? false : enabledNames.has(entry.name)
+    return { ...entry, directoryEnabled, effective, sessionOverride: override ?? null }
+  }
+
+  const roots = snapshots.map((snapshot) => ({
+    scope: snapshot.scope,
+    root: snapshot.root,
+    enabled: snapshot.enabled.map((entry) => annotate(entry, true)),
+    disabled: snapshot.disabled.map((entry) => annotate(entry, false)),
+  }))
+
+  return {
+    plugin: 'dsh-studio@0.6.0',
+    cwd,
+    sessionId: sessionId ?? null,
+    sessionOverrides: overrides,
+    roots,
+  }
+}
+
+/** 在某个根目录的技能列表里按名字找一项（大小写不敏感）。 */
+function findSkillEntry(list, name) {
+  const wanted = cleanSkillName(name).toLowerCase()
+  if (!wanted) return undefined
+  return list.find((entry) => entry.name.toLowerCase() === wanted || basename(entry.dir).toLowerCase() === wanted)
+}
+
+/**
+ * 找到技能文件的实际来源。
+ * 优先已启用的副本（项目目录优先于全局目录），没有已启用副本时再找停用区，
+ * 这样即使某个项目目录里停用了同名技能、全局目录仍启用，也能找到真正生效的那一份。
+ */
+function locateSkill(cwd, name) {
+  const wanted = cleanSkillName(name)
+  if (!wanted) return undefined
+  const ordered = skillRoots(cwd).slice().reverse()
+  const enabledHits = []
+  const disabledHits = []
+  for (const { root, scope } of ordered) {
+    const snapshot = scanRoot(root, scope)
+    const enabled = findSkillEntry(snapshot.enabled, wanted)
+    if (enabled) enabledHits.push({ ...enabled, enabled: true, scope, root })
+    const disabled = findSkillEntry(snapshot.disabled, wanted)
+    if (disabled) disabledHits.push({ ...disabled, enabled: false, scope, root })
+  }
+  return enabledHits[0] ?? disabledHits[0]
+}
+
+/** 读取 SKILL.md 的 frontmatter 与正文。 */
+function readSkillDocument(file) {
+  try {
+    const raw = readFileSync(file, 'utf8')
+    if (!raw.startsWith('---')) return { content: raw.trim() }
+    const end = raw.indexOf('\n---', 3)
+    if (end < 0) return { content: raw.trim() }
+    const frontmatter = raw.slice(3, end)
+    return {
+      name: /^name:\s*(.+)$/m.exec(frontmatter)?.[1]?.trim(),
+      description: /^description:\s*(.+)$/m.exec(frontmatter)?.[1]?.trim(),
+      whenToUse: /^whenToUse:\s*(.+)$/m.exec(frontmatter)?.[1]?.trim(),
+      content: raw.slice(end + 4).trim(),
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * 构造按会话注册的运行时技能。
+ * enabled=true 时用原文让该技能在会话目录里可用；
+ * enabled=false 时注册一个同名但不可调用的影子，把全局/项目提供者遮住。
+ */
+function buildRuntimeSkillDefinition(hit, enabled) {
+  const file = join(hit.dir, 'SKILL.md')
+  const document = readSkillDocument(file) ?? {}
+  const description = String(document.description || hit.description || hit.name).trim() || hit.name
+  if (!enabled) {
+    return {
+      name: hit.name,
+      description,
+      content: '',
+      source: 'runtime',
+      invocation: { modelInvocable: false, userInvocable: false },
+    }
+  }
+  return {
+    name: hit.name,
+    description,
+    ...(document.whenToUse ? { whenToUse: document.whenToUse } : {}),
+    content: document.content ?? '',
+    source: 'runtime',
+    invocation: { modelInvocable: true, userInvocable: true },
+    resourceBase: { kind: 'directory', path: hit.dir },
+    path: file,
+  }
 }
 
 /** 去掉用户输入里常见的包裹符号（引号、尖括号、方括号）。 */
@@ -549,16 +685,187 @@ export const inject = ['tools']
 export function apply(ctx) {
   const tools = ctx.tools
 
+  // ------------------------------------------------------------ 会话级技能覆盖
+  // 全局/项目开关改的是技能目录；会话开关不改目录，而是在该 agent 的
+  // 技能作用域里注册一个运行时技能：启用时提供正文，停用时提供同名阴影。
+
+  const sessionShadows = new Map()
+  const sessionRefreshChains = new Map()
+  const sessionIdOf = (agent) =>
+    typeof agent?.id === 'string' && agent.id ? agent.id : agent?.session?.id
+
+  function queueSessionRefresh(sessionId, task) {
+    const previous = sessionRefreshChains.get(sessionId) ?? Promise.resolve()
+    const next = previous.catch(() => {}).then(task)
+    sessionRefreshChains.set(sessionId, next)
+    next
+      .catch(() => {})
+      .finally(() => {
+        if (sessionRefreshChains.get(sessionId) === next) sessionRefreshChains.delete(sessionId)
+      })
+    return next
+  }
+
+  async function disposeSessionShadow(sessionId) {
+    const entry = sessionShadows.get(sessionId)
+    if (!entry) return
+    sessionShadows.delete(sessionId)
+    try {
+      await entry.fiber?.dispose?.()
+    } catch {
+      /* 旧代清理失败不影响重新注册 */
+    }
+  }
+
+  function refreshSessionShadows(agent, cwd) {
+    const sessionId = sessionIdOf(agent)
+    if (!sessionId) return Promise.resolve({ ok: false, error: '没有活动会话' })
+    return queueSessionRefresh(sessionId, async () => {
+      await disposeSessionShadow(sessionId)
+      const overrides = sessionSkillOverrides(sessionId)
+      const definitions = []
+      for (const [name, state] of Object.entries(overrides)) {
+        if (state !== 'on' && state !== 'off') continue
+        const hit = locateSkill(cwd, name)
+        if (!hit) continue
+        definitions.push(buildRuntimeSkillDefinition(hit, state === 'on'))
+      }
+      if (definitions.length === 0) return { ok: true, count: 0 }
+      let fiber
+      try {
+        fiber = agent.ctx.inject(['skills'], (scope) => {
+          for (const definition of definitions) scope.skills.register(definition)
+        })
+        sessionShadows.set(sessionId, { fiber, agent })
+        await fiber
+        return { ok: true, count: definitions.length }
+      } catch (error) {
+        try {
+          await fiber?.dispose?.()
+        } catch {
+          /* ignore */
+        }
+        if (sessionShadows.get(sessionId)?.fiber === fiber) sessionShadows.delete(sessionId)
+        return { ok: false, error: String(error?.message ?? error) }
+      }
+    })
+  }
+
+  async function refreshAllSessionShadows() {
+    const agents = [...sessionShadows.values()].map((entry) => entry.agent)
+    for (const agent of agents) {
+      try {
+        const cwd = await resolveCwd(ctx, agent)
+        await refreshSessionShadows(agent, cwd)
+      } catch {
+        /* 单个会话刷新失败不影响其他会话 */
+      }
+    }
+  }
+
+  async function toggleSessionSkill({ cwd, agent, name, enable }) {
+    const sessionId = sessionIdOf(agent)
+    if (!sessionId) return { ok: false, error: '当前没有活动会话，无法设置本会话开关' }
+    const wanted = cleanSkillName(name)
+    if (!wanted) return { ok: false, error: '缺少技能名 name' }
+    const hit = locateSkill(cwd, wanted)
+    if (!hit) {
+      const names = [
+        ...new Set(
+          skillRoots(cwd).flatMap(({ root, scope }) => {
+            const snapshot = scanRoot(root, scope)
+            return [...snapshot.enabled, ...snapshot.disabled].map((entry) => entry.name)
+          }),
+        ),
+      ]
+      return { ok: false, error: `找不到技能 "${wanted}"${names.length > 0 ? '。可用：' + names.join(', ') : ''}` }
+    }
+    const previous = sessionSkillOverrides(sessionId)[hit.name] ?? null
+    const effective = previous === 'on' ? true : previous === 'off' ? false : hit.enabled
+    if (effective === enable) {
+      return {
+        ok: true,
+        noop: true,
+        name: hit.name,
+        scope: 'session',
+        effective,
+        globalEnabled: hit.enabled,
+        sessionOverride: previous,
+      }
+    }
+    // 结果与全局/目录状态一致时不需要覆盖；否则记下让本会话偏离目录状态的值。
+    const nextOverride = enable === hit.enabled ? null : enable ? 'on' : 'off'
+    if (!setSessionSkillOverride(sessionId, hit.name, nextOverride)) {
+      return { ok: false, error: '无法保存本会话的技能设置' }
+    }
+    let applied
+    try {
+      applied = await refreshSessionShadows(agent, cwd)
+    } catch (error) {
+      applied = { ok: false, error: String(error?.message ?? error) }
+    }
+    if (!applied.ok) {
+      setSessionSkillOverride(sessionId, hit.name, previous)
+      try {
+        await refreshSessionShadows(agent, cwd)
+      } catch {
+        /* ignore */
+      }
+      return { ok: false, error: '设置本会话技能失败：' + applied.error }
+    }
+    return {
+      ok: true,
+      noop: false,
+      name: hit.name,
+      scope: 'session',
+      action: enable ? 'enabled' : 'disabled',
+      effective: enable,
+      globalEnabled: hit.enabled,
+      sessionOverride: nextOverride,
+    }
+  }
+
+  ctx.effect(
+    () => async () => {
+      const fibers = [...sessionShadows.values()].map((entry) => entry.fiber)
+      sessionShadows.clear()
+      await Promise.allSettled(fibers.map((fiber) => fiber?.dispose?.()))
+    },
+    'dsh-studio session-level skill shadows',
+  )
+
+  ctx.on('agent/disposed', ({ agent }) => {
+    const sessionId = sessionIdOf(agent)
+    if (sessionId) sessionShadows.delete(sessionId)
+  })
+
+  // 插件（重新）装配时，已存在的会话也要应用它保存的会话级覆盖。
+  const agentsForRestore = ctx.get('agents')
+  if (agentsForRestore?.list) {
+    for (const agent of agentsForRestore.list()) {
+      const sessionId = sessionIdOf(agent)
+      if (!sessionId) continue
+      if (Object.keys(sessionSkillOverrides(sessionId)).length === 0) continue
+      resolveCwd(ctx, agent)
+        .then((cwd) => refreshSessionShadows(agent, cwd))
+        .catch(() => {})
+    }
+  }
+
   tools.register({
     name: 'studio_skills',
     description:
-      '管理技能。action=list 列出；view 查看内容；disable/enable 开关；import 从 GitHub 仓库地址、SKILL.md 文件或 zip/tar.gz 压缩包导入。',
+      '管理技能。action=list 列出；view 查看内容；disable/enable 开关（scope 默认 global；project 作用于当前工作区；session 只作用于当前会话）；import 从 GitHub 仓库地址、SKILL.md 文件或 zip/tar.gz 压缩包导入。',
     parameters: {
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['list', 'view', 'disable', 'enable', 'import'] },
         name: { type: 'string', description: '技能名（SKILL.md 的 name 或目录名）' },
-        scope: { type: 'string', enum: ['global', 'project'], description: '默认 global' },
+        scope: {
+          type: 'string',
+          enum: ['global', 'project', 'session'],
+          description: '默认 global；session 表示仅当前会话生效',
+        },
         source: { type: 'string', description: 'import 的来源：GitHub 网址 / .md 路径 / 压缩包路径' },
         force: { type: 'boolean', description: 'import 时覆盖同名技能' },
       },
@@ -572,19 +879,27 @@ export function apply(ctx) {
     async execute(args, exec) {
       const action = args?.action
       const cwd = await resolveCwd(ctx, exec.agent)
-      if (action === 'list') return listSkills(cwd)
+      const sessionId = sessionIdOf(exec.agent)
+      if (action === 'list') return listSkills(cwd, sessionId)
       if (action === 'view') return viewSkill({ cwd, name: args?.name, scope: args?.scope })
       if (action === 'import') {
-        return importSkill({
+        const result = await importSkill({
           cwd,
           source: String(args?.source ?? '').replace(/^["']|["']$/g, ''),
           scope: args?.scope ?? 'global',
           name: args?.name,
           force: args?.force === true,
         })
+        if (result.ok) await refreshAllSessionShadows()
+        return result
       }
       if (action === 'disable' || action === 'enable') {
-        return toggleSkill({ cwd, name: args?.name, scope: args?.scope, enable: action === 'enable' })
+        if (args?.scope === 'session') {
+          return await toggleSessionSkill({ cwd, agent: exec.agent, name: args?.name, enable: action === 'enable' })
+        }
+        const result = toggleSkill({ cwd, name: args?.name, scope: args?.scope, enable: action === 'enable' })
+        if (result.ok && !result.noop) await refreshAllSessionShadows()
+        return result
       }
       return { ok: false, error: `未知 action：${action}` }
     },
@@ -634,13 +949,21 @@ export function apply(ctx) {
       description: '列出当前项目与全局的技能开关状态',
       handler: async (invocation) => {
         const cwd = await resolveCwd(ctx, invocation.agent)
-        const data = listSkills(cwd)
+        const data = listSkills(cwd, invocation.agent?.id)
         const lines = []
         for (const root of data.roots) {
           lines.push(`【${root.scope}】${root.root}`)
-          lines.push(`  已启用 ${root.enabled.length}：${root.enabled.map((s) => s.name).join(', ') || '（无）'}`)
-          lines.push(`  已停用 ${root.disabled.length}：${root.disabled.map((s) => s.name).join(', ') || '（无）'}`)
+          lines.push(`  目录已启用 ${root.enabled.length}：${root.enabled.map((s) => s.name).join(', ') || '（无）'}`)
+          lines.push(`  目录已停用 ${root.disabled.length}：${root.disabled.map((s) => s.name).join(', ') || '（无）'}`)
+          const effective = [...root.enabled, ...root.disabled].filter((s) => s.effective).map((s) => s.name)
+          lines.push(`  本会话生效：${effective.join(', ') || '（无）'}`)
         }
+        const overrides = Object.entries(data.sessionOverrides || {})
+        lines.push(
+          overrides.length > 0
+            ? '本会话覆盖：' + overrides.map(([name, state]) => `${name}=${state === 'on' ? '开' : '关'}`).join('，')
+            : '本会话覆盖：（无）',
+        )
         return { kind: 'success', text: lines.join('\n') }
       },
     })
@@ -715,7 +1038,11 @@ export function apply(ctx) {
         }
         return {
           kind: 'success',
-          text: JSON.stringify({ skills: listSkills(cwd), git: gitState, recentRepos: readRecentRepos() }),
+          text: JSON.stringify({
+            skills: listSkills(cwd, invocation.agent?.id),
+            git: gitState,
+            recentRepos: readRecentRepos(),
+          }),
         }
       },
     })
@@ -723,18 +1050,45 @@ export function apply(ctx) {
     for (const [name, enable] of [['skill-on', true], ['skill-off', false]]) {
       commands.register({
         name,
-        description: `${enable ? '启用' : '停用'}一个技能，可加 --project 指定当前项目作用域`,
-        input: { hint: '<技能名> [--project]' },
+        description: `${enable ? '启用' : '停用'}一个技能：默认改全局；加 --session 只改当前会话；加 --project 作用于当前工作区`,
+        input: { hint: '<技能名> [--session|--project]' },
         handler: async (invocation) => {
           const parts = String(invocation.rawInput ?? '').trim().split(/\s+/).filter(Boolean)
-          const scope = parts.includes('--project') ? 'project' : 'global'
+          const sessionFlag = parts.includes('--session')
+          const projectFlag = parts.includes('--project')
+          if (sessionFlag && projectFlag) {
+            return { kind: 'error', text: '不能同时使用 --session 和 --project' }
+          }
+          const scope = sessionFlag ? 'session' : projectFlag ? 'project' : 'global'
           const words = parts.filter((part) => !part.startsWith('--'))
           const target = words[0]
-          if (!target) return { kind: 'error', text: '用法：/' + name + ' <技能名> [--project]' }
+          if (!target) return { kind: 'error', text: '用法：/' + name + ' <技能名> [--session|--project]' }
           const trailing = words.slice(1)
           const cwd = await resolveCwd(ctx, invocation.agent)
+
+          if (scope === 'session') {
+            const result = await toggleSessionSkill({ cwd, agent: invocation.agent, name: target, enable })
+            if (!result.ok) return { kind: 'error', text: result.error }
+            const lines = [
+              result.noop
+                ? `${result.name} 本会话已经是${enable ? '启用' : '停用'}状态`
+                : `${enable ? '已在本会话启用' : '已在本会话停用'} ${result.name}`,
+            ]
+            if (!result.globalEnabled) {
+              lines.push(
+                enable
+                  ? '注意：该技能的全局/目录状态仍是停用，只在当前会话可用。'
+                  : '注意：该技能的全局/目录状态仍是停用。',
+              )
+            }
+            if (enable) lines.push('现在直接描述你的需求即可，模型会在本会话自动加载它。')
+            if (trailing.length > 0) lines.push('技能名后面的文字已忽略；请把需求单独作为下一条消息发送。')
+            return { kind: 'success', text: lines.join('\n') }
+          }
+
           const result = toggleSkill({ cwd, name: target, scope, enable })
           if (!result.ok) return { kind: 'error', text: result.error }
+          if (!result.noop) await refreshAllSessionShadows()
           const scopeLabel = scope === 'project' ? '当前项目' : '全局'
           const lines = [
             result.noop
@@ -779,10 +1133,22 @@ export function apply(ctx) {
   // ------------------------------------------------------------ 新会话自动拉取
 
   ctx.on('agent/created', async (payload) => {
+    const agent = payload?.agent
+    if (!agent) return
+    let cwd
     try {
-      const agent = payload?.agent
-      if (!agent) return
-      const cwd = await resolveCwd(ctx, agent)
+      cwd = await resolveCwd(ctx, agent)
+      // 会话创建/恢复时恢复它保存的会话级技能覆盖。
+      await refreshSessionShadows(agent, cwd)
+    } catch (error) {
+      try {
+        ctx.logger?.warn?.('dsh-studio: 恢复会话级技能失败：' + String(error?.message ?? error))
+      } catch {
+        /* ignore */
+      }
+    }
+    try {
+      if (!cwd) return
       if (!isRepo(cwd)) return
       const remote = await remoteUrl(cwd)
       if (!remote) return
@@ -790,7 +1156,7 @@ export function apply(ctx) {
       lastPull.set(agent.id, { at: new Date().toISOString(), ok: true, cwd, output })
     } catch (error) {
       try {
-        lastPull.set(payload?.agent?.id ?? 'unknown', {
+        lastPull.set(agent.id ?? 'unknown', {
           at: new Date().toISOString(),
           ok: false,
           error: String(error?.message ?? error),

@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-studio",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
   "description": "DSH 工作台：技能开关管理 + GitHub 一键同步",

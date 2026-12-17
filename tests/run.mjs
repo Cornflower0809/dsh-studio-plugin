@@ -17,6 +17,7 @@ const check = (name, ok, detail = '') => {
 
 const workspace = mkdtempSync(join(tmpdir(), 'studio-test-'))
 process.chdir(workspace)
+process.env.DSH_HOME = join(workspace, 'dsh-home')
 
 // 造一个项目级技能
 const projectSkills = join(workspace, '.dsh', 'skills')
@@ -26,13 +27,42 @@ writeFileSync(
   '---\nname: demo-skill\ndescription: 测试用技能\n---\n\n# Demo\n',
   'utf8',
 )
+mkdirSync(join(projectSkills, '.disabled', 'session-demo'), { recursive: true })
+writeFileSync(
+  join(projectSkills, '.disabled', 'session-demo', 'SKILL.md'),
+  '---\nname: session-demo\ndescription: 测试会话级启用\n---\n\n# Session Only\n',
+  'utf8',
+)
 
 const tools = new Map()
 const commands = new Map()
+const runtimeFibers = []
+const fakeAgent = {
+  id: 'test-agent',
+  ctx: {
+    inject(deps, callback) {
+      const state = { defs: [], disposed: false }
+      runtimeFibers.push(state)
+      callback({
+        skills: {
+          register(def) {
+            state.defs.push(def)
+            return () => {}
+          },
+        },
+      })
+      return { dispose: async () => { state.disposed = true } }
+    },
+  },
+}
 const ctx = {
   tools: { register: (def) => { tools.set(def.name, def); return () => {} } },
   get: (name) => (name === 'commands' ? { register: (def) => { commands.set(def.name, def); return () => {} } } : undefined),
   on: () => () => {},
+  effect: (execute) => {
+    const cleanup = execute()
+    return () => (typeof cleanup === 'function' ? cleanup() : undefined)
+  },
 }
 
 const mod = await import(pathToFileURL(join(pluginDir, 'index.js')).href)
@@ -46,7 +76,7 @@ check('注册了 /skill-off 命令', commands.has('skill-off'))
 check('注册了 /skill-show 命令', commands.has('skill-show'))
 check('注册了 /skill-import 命令', commands.has('skill-import'))
 
-const exec = { agent: { id: 'test-agent' } }
+const exec = { agent: fakeAgent }
 const run = (name, args) => tools.get(name).execute(args, exec)
 
 // --- 列表
@@ -128,6 +158,55 @@ const onAgain2 = await commands.get('skill-on').handler({ agent: { id: 'test-age
 check('/skill-on 对已启用技能幂等', onAgain2.kind === 'success' && /已经是启用状态/.test(onAgain2.text), onAgain2.text)
 const onWithTrailing = await commands.get('skill-on').handler({ agent: { id: 'test-agent' }, rawInput: 'demo-skill --project 我想做个游戏' })
 check('/skill-on 容忍附加文字并提示', onWithTrailing.kind === 'success' && /已忽略/.test(onWithTrailing.text), onWithTrailing.text)
+
+// --- 会话级开启/停用：不改技能目录，只在当前会话作用域注册运行时覆盖
+out = await run('studio_skills', { action: 'disable', name: 'demo-skill', scope: 'session' })
+check('会话级停用成功', out.ok === true && out.action === 'disabled' && out.sessionOverride === 'off', JSON.stringify(out))
+let activeFiber = [...runtimeFibers].reverse().find((item) => !item.disposed)
+check(
+  '会话级停用注册了不可调用的影子',
+  !!activeFiber && activeFiber.defs.some((def) => def.name === 'demo-skill' && def.invocation?.modelInvocable === false),
+)
+out = await run('studio_skills', { action: 'list' })
+let projectView = out.roots.find((root) => root.scope === 'project')
+let demoEntry = projectView.enabled.find((skill) => skill.name === 'demo-skill')
+check('列表显示会话状态为停用', !!demoEntry && demoEntry.directoryEnabled === true && demoEntry.effective === false && demoEntry.sessionOverride === 'off')
+
+out = await run('studio_skills', { action: 'enable', name: 'demo-skill', scope: 'session' })
+check('会话级重新启用成功', out.ok === true && out.noop === false && out.sessionOverride === null, JSON.stringify(out))
+check('取消覆盖时释放会话影子', runtimeFibers[runtimeFibers.length - 1]?.disposed === true)
+out = await run('studio_skills', { action: 'list' })
+projectView = out.roots.find((root) => root.scope === 'project')
+demoEntry = projectView.enabled.find((skill) => skill.name === 'demo-skill')
+check('列表显示会话状态为启用', !!demoEntry && demoEntry.effective === true && demoEntry.sessionOverride === null)
+
+out = await run('studio_skills', { action: 'enable', name: 'session-demo', scope: 'session' })
+check(
+  '会话级启用全局停用的技能',
+  out.ok === true && out.action === 'enabled' && out.globalEnabled === false && out.sessionOverride === 'on',
+  JSON.stringify(out),
+)
+activeFiber = [...runtimeFibers].reverse().find((item) => !item.disposed)
+check(
+  '会话级启用注册了可调用的运行时技能',
+  !!activeFiber && activeFiber.defs.some((def) => def.name === 'session-demo' && def.invocation?.modelInvocable === true && def.content.includes('Session Only')),
+)
+out = await run('studio_skills', { action: 'list' })
+projectView = out.roots.find((root) => root.scope === 'project')
+const sessionDemo = projectView.disabled.find((skill) => skill.name === 'session-demo')
+check(
+  '列表显示停用技能在本会话启用',
+  !!sessionDemo && sessionDemo.directoryEnabled === false && sessionDemo.effective === true && sessionDemo.sessionOverride === 'on',
+)
+
+const sessionOn = await commands.get('skill-on').handler({ agent: fakeAgent, rawInput: 'session-demo --session' })
+check('/skill-on --session 幂等成功', sessionOn.kind === 'success', sessionOn.text)
+const sessionOff = await commands.get('skill-off').handler({ agent: fakeAgent, rawInput: 'session-demo --session' })
+check('/skill-off --session 生效', sessionOff.kind === 'success', sessionOff.text)
+const conflictingFlags = await commands.get('skill-on').handler({ agent: fakeAgent, rawInput: 'session-demo --session --project' })
+check('--session 与 --project 互斥', conflictingFlags.kind === 'error' && /不能同时/.test(conflictingFlags.text), conflictingFlags.text)
+const stateWithSession = JSON.parse((await commands.get('studio-state').handler({ agent: fakeAgent, rawInput: '' })).text)
+check('studio-state 含会话覆盖信息', stateWithSession.skills.sessionId === 'test-agent' && typeof stateWithSession.skills.sessionOverrides === 'object')
 
 out = await run('studio_skills', { action: 'view', name: 'no-such-skill' })
 check('view 不存在的技能报错', out.ok === false && typeof out.error === 'string')

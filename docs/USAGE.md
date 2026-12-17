@@ -18,7 +18,7 @@ DSH 会把该目录链接进当前 profile 并启用。之后刷新页面即可�
 
 ### 方式 B：用 archive 发布包
 
-1. 下载 `release/dsh-studio-0.5.0.zip` 并解压。
+1. 下载 `release/dsh-studio-0.6.0.zip` 并解压。
 2. 在解压目录执行：
 
 ```powershell
@@ -53,14 +53,17 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 ## 3. 技能管理
 
-### 3.1 开关
+### 3.1 开关：本会话 / 全局
 
-面板每行一个技能，右侧有「已启用 / 已停用」状态标签和「启用 / 停用」按钮。点击立即生效，无需重启，也无需输入 `/skill-on`。
+每个技能行显示「本会话：已启用/已停用」「全局（或项目）：已启用/已停用」状态，并提供对应按钮：
 
-- **全局**技能：位于 `~/.dsh/skills/`，对所有项目生效
-- **项目**技能：位于 `<工作区>/.dsh/skills/`，只对当前工作区生效
+- **本会话启用 / 本会话停用**：只影响当前对话，不改动技能目录。插件在当前会话的作用域里注册运行时覆盖来实现；同一个会话重新打开后仍保留。
+- **全局启用 / 全局停用**：对 `~/.dsh/skills/` 下的全局技能生效，影响所有会话和所有项目。
+- **项目启用 / 项目停用**：对 `<工作区>/.dsh/skills/` 下的项目技能生效，只改当前工作区。
 
-停用 = 目录移入同级 `.disabled/`。DSH 扫描不到 `SKILL.md` 即认为技能不存在；恢复时移回原处。内容不会被删除。
+本会话的覆盖优先于目录状态；取消覆盖后回到目录状态。目录里停用的技能也可以在单个会话里重新启用（结果会提示“全局仍是停用，只在当前会话可用”）。
+
+全局/项目停用 = 目录移入同级 `.disabled/`。DSH 扫描不到 `SKILL.md` 即认为技能不存在；恢复时移回原处。内容不会被删除。
 
 > 技能只要处于启用状态就已经生效：直接在对话里描述需求即可，模型会按需加载它。不需要每条消息前再输入 `/skill-on`。
 
@@ -144,19 +147,19 @@ gh auth login
 /skills                                   列出所有技能的启用状态
 /skill-show <名字> [--project]            查看技能
 /skill-import <来源> [--project] [--force] 导入技能
-/skill-on <名字> [--project]              启用技能
-/skill-off <名字> [--project]             停用技能
+/skill-on <名字> [--session|--project]    启用：默认全局；--session 仅当前会话；--project 当前工作区
+/skill-off <名字> [--session|--project]   停用：默认全局；--session 仅当前会话；--project 当前工作区
 /git-sync [status|push|pull|create] [仓库名]  仓库同步
 /studio-state                             输出机器可读状态 JSON
 ```
 
-`/skill-on` 和 `/skill-off` 是幂等的：技能已经处于目标状态时也会返回成功提示，不会报错。技能名支持大小写不敏感，也接受 `<名字>`、引号等包裹写法；名字后面多写的文字会被忽略并提示。
+`/skill-on` 和 `/skill-off` 是幂等的：技能已经处于目标状态时也会返回成功提示，不会报错。技能名支持大小写不敏感，也接受 `<名字>`、引号等包裹写法；名字后面多写的文字会被忽略并提示。`--session` 与 `--project` 不能同时使用。
 
 ### 工具速查（供 AI 调用）
 
 | 工具 | 参数 |
 |---|---|
-| `studio_skills` | `action`: `list` / `view` / `disable` / `enable` / `import`；`name`；`scope`: `global` / `project`；`source`；`force` |
+| `studio_skills` | `action`: `list` / `view` / `disable` / `enable` / `import`；`name`；`scope`: `global` / `project` / `session`；`source`；`force` |
 | `studio_git` | `action`: `status` / `init` / `push` / `pull` / `create`；`message`；`name`；`visibility` |
 
 ---
@@ -168,6 +171,7 @@ gh auth login
 | `~/.dsh/skills/<名字>/` | 全局技能 |
 | `~/.dsh/skills/.disabled/<名字>/` | 被停用的全局技能 |
 | `<工作区>/.dsh/skills/` | 项目技能 |
+| `~/.dsh/studio-session-skills.json` | 按会话保存的技能覆盖（`on` / `off`） |
 | `~/.dsh/studio-repos.json` | 最近使用的仓库名（仅名字，不含凭据） |
 | 插件目录 | 由 DSH 链接安装，勿手动编辑 profile 的 package.json / cordis.patch.yml |
 

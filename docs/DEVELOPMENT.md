@@ -140,6 +140,26 @@ interface CommandInputDescriptor {
 
 ---
 
+## 0.6.0：本会话与全局两种开关
+
+需求是「开启 skill 分成会话开启和全局开启」。查看 `dsh-tool-skill` 后确认技能目录本来就有会话作用域：`lookupFor` 用 `scope: agent` 读取技能；`dsh-skill` 注册表按作用域分层，最近一层的同名运行时技能会覆盖全局/项目提供者。
+
+实现选择：
+
+- **全局/项目开关仍然移动目录**（0.1.0 以来的行为），因为这是跨会话最稳定的方式。
+- **本会话开关不改目录**，改在当前 agent 作用域注册运行时技能：
+  - 本会话停用一个全局启用的技能 → 注册同名、`modelInvocable: false`、`userInvocable: false` 的影子，目录里的技能仍在但只在本会话被遮住。
+  - 本会话启用一个全局停用的技能 → 从 `.disabled/` 读取正文，注册同名可调用的运行时技能，只在本会话可用。
+- 通过 `agent.ctx.inject(['skills'], scope => scope.skills.register(...))` 注册，运行时技能的所有权随注入 fiber 一起释放。
+- 覆盖状态写入 `~/.dsh/studio-session-skills.json`，按 session id 保存；`agent/created` 时恢复，插件重装时对已存在 agent 也恢复。
+- 每次切换会排队重建该会话的运行时覆盖层，避免旧影子未释放时同名注册冲突。全局开关变化后会刷新所有活动会话的覆盖，保证技能目录移动后的 `resourceBase` 仍指向真实路径。
+
+一个容易忽略的细节：项目目录里停用同名技能并不代表技能不可用——只要全局目录仍有启用副本，它就在注册表里。因此 `locateSkill` 先找所有启用副本（项目优先），找不到才回落到停用区。
+
+真实运行验证过：临时技能在本会话停用后从 `<available_skills>` 立刻消失，重新启用后又出现；全局目录状态没有被改动。测试从 46 项增至 59 项。
+
+---
+
 ## 验证范围
 
 **已验证（真实运行实例）**
@@ -149,7 +169,7 @@ interface CommandInputDescriptor {
 - 单文件导入后技能立刻出现在可用技能目录
 - git init、提交、无远程时报错信息
 - 三个界面槽位注册为 active（`settings.section`、`sidebar.footer.action`、`shell.overlay`）
-- 集成测试 38 项
+- 集成测试 59 项（含会话级覆盖的注册/释放、会话级启用停用、命令参数）
 
 **未验证**
 

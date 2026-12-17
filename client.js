@@ -50,10 +50,10 @@ window.__ModuleLoader__.load({
 .dsws-sub { font-size: 12px; color: var(--dsw-alias-label-secondary, #888); line-height: 1.5; }
 .dsws-card { border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.28)); border-radius: 10px; background: var(--dsw-alias-bg-layer-1, transparent); padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
 .dsws-cardtitle { font-size: 13px; font-weight: 600; }
-.dsws-row { display: flex; align-items: center; gap: 10px; padding: 7px 0; border-top: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.16)); }
+.dsws-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 7px 0; border-top: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.16)); }
 .dsws-row:first-of-type { border-top: none; }
 .dsws-main { flex: 1 1 auto; min-width: 0; }
-.dsws-name { font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dsws-name { font-size: 13px; font-weight: 500; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 0; }
 .dsws-desc { font-size: 12px; color: var(--dsw-alias-label-secondary, #888); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dsws-tag { font-size: 11px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.4)); color: var(--dsw-alias-label-secondary, #888); flex: 0 0 auto; }
 .dsws-state { font-size: 11px; font-weight: 500; margin-left: 8px; padding: 1px 6px; border-radius: 999px; background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.14)); color: var(--dsw-alias-label-secondary, #888); }
@@ -120,25 +120,35 @@ window.__ModuleLoader__.load({
 
     // ---------------------------------------------------------------- 基础控件
 
-    function SkillRow({ skill, checked, busy, onToggle, onView }) {
+    function SkillRow({ skill, checked, busy, onToggle, onToggleSession, onView }) {
+      const sessionOn = typeof skill.effective === 'boolean' ? skill.effective : checked
+      const directoryLabel = skill.scope === 'project' ? '项目' : '全局'
       return h('div', { className: 'dsws-row' },
         h('div', { className: 'dsws-main' },
           h('div', { className: 'dsws-name' },
             skill.name,
-            h('span', { className: 'dsws-state', 'data-on': checked ? 'true' : 'false' }, checked ? '已启用' : '已停用'),
+            h('span', { className: 'dsws-state', 'data-on': sessionOn ? 'true' : 'false' }, sessionOn ? '本会话：已启用' : '本会话：已停用'),
+            h('span', { className: 'dsws-state', 'data-on': checked ? 'true' : 'false' }, `${directoryLabel}：${checked ? '已启用' : '已停用'}`),
           ),
           skill.description ? h('div', { className: 'dsws-desc', title: skill.description }, skill.description) : null,
         ),
         h('button', { type: 'button', className: 'dsws-btn', onClick: () => onView?.(skill) }, '查看'),
-        h('span', { className: 'dsws-tag' }, skill.scope === 'project' ? '项目' : '全局'),
+        h('button', {
+          type: 'button',
+          className: 'dsws-btn',
+          'data-tone': sessionOn ? 'danger' : 'primary',
+          disabled: busy,
+          title: sessionOn ? '只在当前会话停用' : '只在当前会话启用',
+          onClick: () => onToggleSession?.(skill, !sessionOn),
+        }, busy ? '…' : sessionOn ? '本会话停用' : '本会话启用'),
         h('button', {
           type: 'button',
           className: 'dsws-btn',
           'data-tone': checked ? 'danger' : 'primary',
           disabled: busy,
-          title: checked ? '停用此技能' : '启用此技能',
+          title: checked ? `在${directoryLabel}目录停用` : `在${directoryLabel}目录启用`,
           onClick: () => onToggle(skill, !checked),
-        }, busy ? '…' : checked ? '停用' : '启用'),
+        }, busy ? '…' : `${directoryLabel}${checked ? '停用' : '启用'}`),
       )
     }
 
@@ -157,7 +167,7 @@ window.__ModuleLoader__.load({
       '/git-sync create',
       '/studio-state',
     ]
-    const ACTION_POOL = ['status', 'push', 'pull', 'create']
+    const ACTION_POOL = ['status', 'push', 'pull', 'create', '--session', '--project']
 
     function CommandConsole({ ctx, sessionId, skillNames, repoNames }) {
       const [text, setText] = useState('')
@@ -368,7 +378,22 @@ window.__ModuleLoader__.load({
         try {
           const flag = skill.scope === 'project' ? ' --project' : ''
           await runCommand(ctx, sessionId, `/${enable ? 'skill-on' : 'skill-off'} ${skill.name}${flag}`)
-          setNotice(`${enable ? '已启用' : '已停用'} ${skill.name}`)
+          setNotice(`${enable ? '已启用' : '已停用'} ${skill.name}（${skill.scope === 'project' ? '当前项目' : '全局'}）`)
+          await refresh()
+        } catch (err) {
+          setError(String(err?.message ?? err))
+        } finally {
+          setBusy('')
+        }
+      }, [ctx, sessionId, refresh])
+
+      const toggleSession = useCallback(async (skill, enable) => {
+        setBusy(skill.name)
+        setNotice('')
+        setError('')
+        try {
+          await runCommand(ctx, sessionId, `/${enable ? 'skill-on' : 'skill-off'} ${skill.name} --session`)
+          setNotice(enable ? `已为当前会话启用 ${skill.name}` : `已为当前会话停用 ${skill.name}`)
           await refresh()
         } catch (err) {
           setError(String(err?.message ?? err))
@@ -429,7 +454,7 @@ window.__ModuleLoader__.load({
 
         h('div', { className: 'dsws-card' },
           h('div', { className: 'dsws-cardtitle' }, '技能'),
-          h('div', { className: 'dsws-sub' }, '全局影响所有项目；项目只影响当前工作区。点击“启用/停用”立即生效，无需重启；技能已启用时直接对话即可，不需要再输入 /skill-on。'),
+          h('div', { className: 'dsws-sub' }, '「本会话启用/停用」只影响当前对话；全局/项目按钮改的是技能目录，对所有会话生效。点击立即生效，无需重启。技能已启用时直接对话即可，不用再输入 /skill-on。'),
           roots.length === 0
             ? h('div', { className: 'dsws-empty' }, loading ? '正在读取技能目录…' : '没有找到技能根目录。')
             : roots.map((root) => h('div', { key: root.scope },
@@ -444,6 +469,7 @@ window.__ModuleLoader__.load({
                 checked: true,
                 busy: busy === skill.name,
                 onToggle: toggle,
+                onToggleSession: toggleSession,
                 onView: showSkill,
               })),
               root.disabled.map((skill) => h(SkillRow, {
@@ -452,6 +478,7 @@ window.__ModuleLoader__.load({
                 checked: false,
                 busy: busy === skill.name,
                 onToggle: toggle,
+                onToggleSession: toggleSession,
                 onView: showSkill,
               })),
             )),
