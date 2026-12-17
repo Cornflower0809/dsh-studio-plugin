@@ -18,7 +18,7 @@ DSH 会把该目录链接进当前 profile 并启用。之后刷新页面即可�
 
 ### 方式 B：用 archive 发布包
 
-1. 下载 `release/dsh-studio-0.4.0.zip` 并解压。
+1. 下载 `release/dsh-studio-0.4.1.zip` 并解压。
 2. 在解压目录执行：
 
 ```powershell

@@ -2,6 +2,12 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，版本号使用语义化版本。
 
+## [0.4.1] - 2026-12-17
+
+### 修复
+- 客户端插件未注入 `remote` 与 `remote.commands` 服务，面板显示 `cannot get property "remote" without inject`。
+- 客户端调用命令时未传当前会话 ID，且把 `ctx.remote.commands.execute` 的返回值按错误结构解析；现按 `{ ok, value }` 处理并通过 `useSessions` 取当前会话。
+
 ## [0.4.0] - 2026-12-13
 
 ### 新增

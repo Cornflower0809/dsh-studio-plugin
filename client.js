@@ -87,30 +87,27 @@ window.__ModuleLoader__.load({
 
     // ---------------------------------------------------------------- 宿主调用
 
-    async function runCommand(ctx, line) {
-      const commands = ctx?.remote?.commands
+    async function runCommand(ctx, sessionId, line) {
+      if (!sessionId) throw new Error('没有活动会话：请先打开一个会话再操作')
+      const commands = ctx.remote.commands
       if (!commands || typeof commands.execute !== 'function') {
         throw new Error('宿主命令通道不可用（ctx.remote.commands.execute）')
       }
-      const controller = new AbortController()
-      let execution
-      try {
-        execution = await commands.execute(line, [], controller.signal)
-      } catch (first) {
-        try {
-          execution = await commands.execute(line)
-        } catch {
-          throw first
-        }
+      const outcome = await commands.execute(sessionId, line, [])
+      if (!outcome || outcome.ok !== true) {
+        const failure = outcome?.error
+        throw new Error(failure ? `${failure.code}: ${failure.message}` : '命令执行失败')
       }
-      const result = execution?.result ?? execution
+      const execution = outcome.value
+      if (execution === undefined) throw new Error('未知或格式错误的命令：' + line)
+      const result = execution.result
       if (!result || typeof result !== 'object') throw new Error('命令没有返回结果')
       if (result.kind === 'error') throw new Error(result.text || '命令执行失败')
       return result.text ?? ''
     }
 
-    async function loadState(ctx) {
-      const raw = await runCommand(ctx, '/studio-state')
+    async function loadState(ctx, sessionId) {
+      const raw = await runCommand(ctx, sessionId, '/studio-state')
       try {
         return JSON.parse(raw)
       } catch {
@@ -166,7 +163,7 @@ window.__ModuleLoader__.load({
     ]
     const ACTION_POOL = ['status', 'push', 'pull', 'create']
 
-    function CommandConsole({ ctx, skillNames, repoNames }) {
+    function CommandConsole({ ctx, sessionId, skillNames, repoNames }) {
       const [text, setText] = useState('')
       const [output, setOutput] = useState('')
       const [error, setError] = useState('')
@@ -206,7 +203,7 @@ window.__ModuleLoader__.load({
         setError('')
         setOutput('')
         try {
-          setOutput(await runCommand(ctx, line))
+          setOutput(await runCommand(ctx, sessionId, line))
         } catch (err) {
           setError(String(err?.message ?? err))
         } finally {
@@ -257,7 +254,7 @@ window.__ModuleLoader__.load({
 
     // ---------------------------------------------------------------- 导入
 
-    function ImportCard({ ctx, onDone }) {
+    function ImportCard({ ctx, sessionId, onDone }) {
       const [source, setSource] = useState('')
       const [scope, setScope] = useState('global')
       const [force, setForce] = useState(false)
@@ -273,7 +270,7 @@ window.__ModuleLoader__.load({
         setMessage('')
         try {
           const flags = (scope === 'project' ? ' --project' : '') + (force ? ' --force' : '')
-          setMessage(await runCommand(ctx, `/skill-import "${value}"${flags}`))
+          setMessage(await runCommand(ctx, sessionId, `/skill-import "${value}"${flags}`))
           setSource('')
           await onDone()
         } catch (err) {
@@ -325,7 +322,12 @@ window.__ModuleLoader__.load({
 
     // ---------------------------------------------------------------- 主面板
 
-    function StudioPanel({ ctx, compact }) {
+    function StudioPanel({ ctx, compact, useSessions }) {
+      const selectSession = typeof useSessions === 'function' ? useSessions : () => undefined
+      const sessionId = selectSession((state) => {
+        const current = Object.values(state.byId ?? {}).find((session) => (session.retainedBy?.mainView ?? 0) > 0)
+        return current?.id
+      })
       const [data, setData] = useState(null)
       const [error, setError] = useState('')
       const [notice, setNotice] = useState('')
@@ -338,19 +340,19 @@ window.__ModuleLoader__.load({
         setLoading(true)
         setError('')
         try {
-          setData(await loadState(ctx))
+          setData(await loadState(ctx, sessionId))
         } catch (err) {
           setError(String(err?.message ?? err))
         } finally {
           setLoading(false)
         }
-      }, [ctx])
+      }, [ctx, sessionId])
 
       useEffect(() => {
         let alive = true
         ;(async () => {
           try {
-            const next = await loadState(ctx)
+            const next = await loadState(ctx, sessionId)
             if (alive) setData(next)
           } catch (err) {
             if (alive) setError(String(err?.message ?? err))
@@ -361,7 +363,7 @@ window.__ModuleLoader__.load({
         return () => {
           alive = false
         }
-      }, [ctx])
+      }, [ctx, sessionId])
 
       const toggle = useCallback(async (skill, enable) => {
         setBusy(skill.name)
@@ -369,7 +371,7 @@ window.__ModuleLoader__.load({
         setError('')
         try {
           const flag = skill.scope === 'project' ? ' --project' : ''
-          await runCommand(ctx, `/${enable ? 'skill-on' : 'skill-off'} ${skill.name}${flag}`)
+          await runCommand(ctx, sessionId, `/${enable ? 'skill-on' : 'skill-off'} ${skill.name}${flag}`)
           setNotice(`${enable ? '已启用' : '已停用'} ${skill.name}`)
           await refresh()
         } catch (err) {
@@ -377,7 +379,7 @@ window.__ModuleLoader__.load({
         } finally {
           setBusy('')
         }
-      }, [ctx, refresh])
+      }, [ctx, sessionId, refresh])
 
       const gitAction = useCallback(async (action) => {
         setBusy('git')
@@ -385,7 +387,7 @@ window.__ModuleLoader__.load({
         setError('')
         try {
           const arg = action === 'create' && repoName.trim() ? ' ' + repoName.trim() : ''
-          const raw = await runCommand(ctx, `/git-sync ${action}${arg}`)
+          const raw = await runCommand(ctx, sessionId, `/git-sync ${action}${arg}`)
           setNotice(raw.slice(0, 600))
           await refresh()
         } catch (err) {
@@ -393,18 +395,18 @@ window.__ModuleLoader__.load({
         } finally {
           setBusy('')
         }
-      }, [ctx, refresh, repoName])
+      }, [ctx, sessionId, refresh, repoName])
 
       const showSkill = useCallback(async (skill) => {
         setError('')
         try {
           const flag = skill.scope === 'project' ? ' --project' : ''
-          const text = await runCommand(ctx, `/skill-show ${skill.name}${flag}`)
+          const text = await runCommand(ctx, sessionId, `/skill-show ${skill.name}${flag}`)
           setViewing({ name: skill.name, text })
         } catch (err) {
           setError(String(err?.message ?? err))
         }
-      }, [ctx])
+      }, [ctx, sessionId])
 
       const roots = data?.skills?.roots ?? []
       const git = data?.git
@@ -499,9 +501,9 @@ window.__ModuleLoader__.load({
             '新建仓库需要 GitHub CLI（gh）。新会话打开时若存在 origin，会自动 git pull。'),
         ),
 
-        h(ImportCard, { ctx, onDone: refresh }),
+        h(ImportCard, { ctx, sessionId, onDone: refresh }),
 
-        h(CommandConsole, { ctx, skillNames, repoNames: recentRepos }),
+        h(CommandConsole, { ctx, sessionId, skillNames, repoNames: recentRepos }),
       )
     }
 
@@ -526,7 +528,7 @@ window.__ModuleLoader__.load({
       }, ICON, wide ? h('span', null, t(ctx, 'studio.title', '工作台')) : null)
     }
 
-    function Overlay({ ctx }) {
+    function Overlay({ ctx, useSessions }) {
       const open = useOpen()
 
       useEffect(() => {
@@ -552,13 +554,13 @@ window.__ModuleLoader__.load({
             h('div', { className: 'dsws-modaltitle' }, t(ctx, 'studio.title', '工作台')),
             h('button', { type: 'button', className: 'dsws-btn', onClick: () => setOpen(false) }, '关闭'),
           ),
-          h('div', { className: 'dsws-modalbody' }, h(StudioPanel, { ctx, compact: true })),
+          h('div', { className: 'dsws-modalbody' }, h(StudioPanel, { ctx, compact: true, useSessions })),
         ),
       )
     }
 
     return {
-      inject: ['slots'],
+      inject: ['slots', 'remote', 'remote.commands', 'locale'],
       apply(ctx) {
         // 设置页
         ctx.slots.inject('settings.section', () =>
@@ -590,7 +592,7 @@ window.__ModuleLoader__.load({
         ctx.slots.inject('shell.overlay', () =>
           ctx.slots.register(
             { name: 'shell.overlay', id: 'dsh-studio-overlay', order: 60 },
-            () => h(Overlay, { ctx }),
+            (props) => h(Overlay, { ctx, ...props }),
           ),
         )
       },

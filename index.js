@@ -98,7 +98,7 @@ function scanRoot(root, scope) {
 
 function listSkills(cwd) {
   const roots = skillRoots(cwd).map(({ root, scope }) => scanRoot(root, scope))
-  return { plugin: 'dsh-studio@0.4.0', cwd, roots }
+  return { plugin: 'dsh-studio@0.4.1', cwd, roots }
 }
 
 function toggleSkill({ cwd, name, scope, enable }) {

@@ -114,6 +114,20 @@ interface CommandInputDescriptor {
 
 ---
 
+## 0.4.1：客户端注入修复
+
+用户打开面板后看到红字 `cannot get property "remote" without inject`。
+
+根因是插件客户端在 `factory` 返回的 `inject` 里只声明了 `slots`，但组件里直接访问了 `ctx.remote` 与 `ctx.locale`。Cordis 的 context 代理对未注入的服务名会直接抛错，于是状态读取失败，面板只能显示「没有找到技能根目录」。
+
+对照内置客户端插件的写法（例如 `dsh-client-ui-commands`），修了三处：
+
+1. `inject` 补上 `remote`、`remote.commands`、`locale`——`remote.commands` 是独立注入的服务名，只注入 `remote` 不够。
+2. `ctx.remote.commands.execute` 的调用签名是 `(sessionId, line, attachments)`，并且要传当前会话 ID；会话 ID 通过槽位标准属性 `useSessions` 取 `retainedBy.mainView > 0` 的那个会话。
+3. 返回值结构是 `{ ok, value }`：失败在 `ok === false` 时带 `error`，成功时 `value` 才是 `{ commandId, result }`。
+
+---
+
 ## 验证范围
 
 **已验证（真实运行实例）**
