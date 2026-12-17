@@ -98,19 +98,43 @@ function scanRoot(root, scope) {
 
 function listSkills(cwd) {
   const roots = skillRoots(cwd).map(({ root, scope }) => scanRoot(root, scope))
-  return { plugin: 'dsh-studio@0.4.1', cwd, roots }
+  return { plugin: 'dsh-studio@0.5.0', cwd, roots }
+}
+
+/** 去掉用户输入里常见的包裹符号（引号、尖括号、方括号）。 */
+function cleanSkillName(raw) {
+  return String(raw ?? '')
+    .trim()
+    .replace(/^['"<\[(]+/, '')
+    .replace(/['">\])]+$/, '')
 }
 
 function toggleSkill({ cwd, name, scope, enable }) {
-  if (!name) return { ok: false, error: '缺少技能名 name' }
+  const wanted = cleanSkillName(name)
+  if (!wanted) return { ok: false, error: '缺少技能名 name' }
   const target = skillRoots(cwd).find((entry) => entry.scope === (scope ?? 'global'))
   if (!target) return { ok: false, error: `未知作用域：${scope}` }
 
   const snapshot = scanRoot(target.root, target.scope)
-  const pool = enable ? snapshot.disabled : snapshot.enabled
-  const hit = pool.find((entry) => entry.name === name || basename(entry.dir) === name)
+  const sameName = (entry) =>
+    entry.name === wanted
+    || basename(entry.dir) === wanted
+    || entry.name.toLowerCase() === wanted.toLowerCase()
+    || basename(entry.dir).toLowerCase() === wanted.toLowerCase()
+
+  // 幂等：目标状态已经达成时直接成功，不再要求"必须处于相反状态"。
+  const already = (enable ? snapshot.enabled : snapshot.disabled).find(sameName)
+  if (already) {
+    return { ok: true, action: enable ? 'enabled' : 'disabled', noop: true, name: already.name, path: already.dir }
+  }
+
+  const hit = (enable ? snapshot.disabled : snapshot.enabled).find(sameName)
   if (!hit) {
-    return { ok: false, error: `在 ${target.scope} 作用域的${enable ? '停用区' : '启用列表'}里找不到技能 "${name}"` }
+    const names = [...snapshot.enabled, ...snapshot.disabled].map((entry) => entry.name)
+    return {
+      ok: false,
+      error: `找不到技能 "${wanted}"（作用域 ${target.scope}）${names.length > 0 ? '。可用：' + names.join(', ') : ''}`,
+    }
   }
 
   const tray = join(target.root, TRAY)
@@ -704,13 +728,22 @@ export function apply(ctx) {
         handler: async (invocation) => {
           const parts = String(invocation.rawInput ?? '').trim().split(/\s+/).filter(Boolean)
           const scope = parts.includes('--project') ? 'project' : 'global'
-          const target = parts.find((p) => !p.startsWith('--'))
+          const words = parts.filter((part) => !part.startsWith('--'))
+          const target = words[0]
           if (!target) return { kind: 'error', text: '用法：/' + name + ' <技能名> [--project]' }
+          const trailing = words.slice(1)
           const cwd = await resolveCwd(ctx, invocation.agent)
           const result = toggleSkill({ cwd, name: target, scope, enable })
-          return result.ok
-            ? { kind: 'success', text: `${enable ? '已启用' : '已停用'} ${result.name}（${scope}）` }
-            : { kind: 'error', text: result.error }
+          if (!result.ok) return { kind: 'error', text: result.error }
+          const scopeLabel = scope === 'project' ? '当前项目' : '全局'
+          const lines = [
+            result.noop
+              ? `${result.name} 已经是${enable ? '启用' : '停用'}状态（${scopeLabel}）`
+              : `${enable ? '已启用' : '已停用'} ${result.name}（${scopeLabel}）`,
+          ]
+          if (enable) lines.push('现在直接描述你的需求即可，模型会自动加载该技能，不需要再输入 /skill-on。')
+          if (trailing.length > 0) lines.push('技能名后面的文字已忽略；请把需求单独作为下一条消息发送。')
+          return { kind: 'success', text: lines.join('\n') }
         },
       })
     }

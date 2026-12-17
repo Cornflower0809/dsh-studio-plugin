@@ -72,6 +72,18 @@ out = await run('studio_skills', { action: 'enable', name: 'demo-skill', scope: 
 check('启用成功', out.ok === true, out.error ?? '')
 check('目录已复原', existsSync(join(projectSkills, 'demo-skill', 'SKILL.md')))
 
+// --- 幂等：对已启用的技能再次启用应直接成功
+out = await run('studio_skills', { action: 'enable', name: 'demo-skill', scope: 'project' })
+check('重复启用是幂等的', out.ok === true && out.noop === true, out.error ?? '')
+
+// --- 用户可能把技能名写成 <name> 或大小写不一致
+out = await run('studio_skills', { action: 'disable', name: '<demo-skill>', scope: 'project' })
+check('尖括号包裹的技能名可用', out.ok === true && out.action === 'disabled', out.error ?? '')
+out = await run('studio_skills', { action: 'disable', name: 'demo-skill', scope: 'project' })
+check('重复停用是幂等的', out.ok === true && out.noop === true, out.error ?? '')
+out = await run('studio_skills', { action: 'enable', name: 'DEMO-SKILL', scope: 'project' })
+check('技能名大小写不敏感', out.ok === true, out.error ?? '')
+
 // --- 幂等性：停用不存在的技能应报错而不是崩溃
 out = await run('studio_skills', { action: 'disable', name: 'nope', scope: 'project' })
 check('停用不存在的技能返回错误', out.ok === false && typeof out.error === 'string')
@@ -106,6 +118,16 @@ out = await run('studio_skills', { action: 'view', name: 'demo-skill', scope: 'p
 check('view 返回元信息与正文', out.ok === true && /# Demo/.test(out.content), out.error ?? '')
 // 此时 demo-skill 已被上面的 /skill-off 命令停用，view 应如实反映
 check('view 如实报告停用状态', out.enabled === false)
+
+// --- 指令层面的幂等与容错
+const offAgain = await commands.get('skill-off').handler({ agent: { id: 'test-agent' }, rawInput: 'demo-skill --project' })
+check('/skill-off 对已停用技能幂等', offAgain.kind === 'success' && /已经是停用状态/.test(offAgain.text), offAgain.text)
+const onAgain = await commands.get('skill-on').handler({ agent: { id: 'test-agent' }, rawInput: 'demo-skill --project' })
+check('/skill-on 重新启用成功', onAgain.kind === 'success', onAgain.text)
+const onAgain2 = await commands.get('skill-on').handler({ agent: { id: 'test-agent' }, rawInput: 'demo-skill --project' })
+check('/skill-on 对已启用技能幂等', onAgain2.kind === 'success' && /已经是启用状态/.test(onAgain2.text), onAgain2.text)
+const onWithTrailing = await commands.get('skill-on').handler({ agent: { id: 'test-agent' }, rawInput: 'demo-skill --project 我想做个游戏' })
+check('/skill-on 容忍附加文字并提示', onWithTrailing.kind === 'success' && /已忽略/.test(onWithTrailing.text), onWithTrailing.text)
 
 out = await run('studio_skills', { action: 'view', name: 'no-such-skill' })
 check('view 不存在的技能报错', out.ok === false && typeof out.error === 'string')

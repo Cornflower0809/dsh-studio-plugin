@@ -18,7 +18,7 @@ DSH 会把该目录链接进当前 profile 并启用。之后刷新页面即可�
 
 ### 方式 B：用 archive 发布包
 
-1. 下载 `release/dsh-studio-0.4.1.zip` 并解压。
+1. 下载 `release/dsh-studio-0.5.0.zip` 并解压。
 2. 在解压目录执行：
 
 ```powershell
@@ -55,12 +55,14 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 ### 3.1 开关
 
-面板每行一个技能，右侧开关。开启/关闭即时生效，无需重启。
+面板每行一个技能，右侧有「已启用 / 已停用」状态标签和「启用 / 停用」按钮。点击立即生效，无需重启，也无需输入 `/skill-on`。
 
 - **全局**技能：位于 `~/.dsh/skills/`，对所有项目生效
 - **项目**技能：位于 `<工作区>/.dsh/skills/`，只对当前工作区生效
 
 停用 = 目录移入同级 `.disabled/`。DSH 扫描不到 `SKILL.md` 即认为技能不存在；恢复时移回原处。内容不会被删除。
+
+> 技能只要处于启用状态就已经生效：直接在对话里描述需求即可，模型会按需加载它。不需要每条消息前再输入 `/skill-on`。
 
 ### 3.2 查看
 
@@ -147,6 +149,8 @@ gh auth login
 /git-sync [status|push|pull|create] [仓库名]  仓库同步
 /studio-state                             输出机器可读状态 JSON
 ```
+
+`/skill-on` 和 `/skill-off` 是幂等的：技能已经处于目标状态时也会返回成功提示，不会报错。技能名支持大小写不敏感，也接受 `<名字>`、引号等包裹写法；名字后面多写的文字会被忽略并提示。
 
 ### 工具速查（供 AI 调用）
 

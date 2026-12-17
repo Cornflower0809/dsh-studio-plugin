@@ -56,10 +56,13 @@ window.__ModuleLoader__.load({
 .dsws-name { font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dsws-desc { font-size: 12px; color: var(--dsw-alias-label-secondary, #888); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dsws-tag { font-size: 11px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.4)); color: var(--dsw-alias-label-secondary, #888); flex: 0 0 auto; }
+.dsws-state { font-size: 11px; font-weight: 500; margin-left: 8px; padding: 1px 6px; border-radius: 999px; background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.14)); color: var(--dsw-alias-label-secondary, #888); }
+.dsws-state[data-on="true"] { color: var(--dsw-alias-state-success-primary, #2a8a4a); }
 .dsws-btn { font: inherit; font-size: 12px; padding: 4px 10px; border-radius: 7px; cursor: pointer; border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.45)); background: transparent; color: var(--dsw-alias-label-primary, inherit); }
 .dsws-btn:hover:not(:disabled) { background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.16)); }
 .dsws-btn:disabled { opacity: .5; cursor: default; }
 .dsws-btn[data-tone="primary"] { border-color: var(--dsw-alias-brand-primary, #247bbf); color: var(--dsw-alias-brand-primary, #247bbf); }
+.dsws-btn[data-tone="danger"] { border-color: var(--dsw-alias-state-error-primary, #c33); color: var(--dsw-alias-state-error-primary, #c33); }
 .dsws-switch { position: relative; width: 36px; height: 20px; border-radius: 999px; border: none; padding: 0; cursor: pointer; background: var(--dsw-alias-state-idle-primary, #999); flex: 0 0 auto; }
 .dsws-switch[aria-checked="true"] { background: var(--dsw-alias-state-success-primary, #2a8a4a); }
 .dsws-switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: transform .16s ease; }
@@ -117,32 +120,25 @@ window.__ModuleLoader__.load({
 
     // ---------------------------------------------------------------- 基础控件
 
-    function Switch({ checked, disabled, onToggle, label }) {
-      return h('button', {
-        type: 'button',
-        className: 'dsws-switch',
-        role: 'switch',
-        'aria-checked': checked ? 'true' : 'false',
-        'aria-label': label,
-        disabled,
-        onClick: onToggle,
-      })
-    }
-
     function SkillRow({ skill, checked, busy, onToggle, onView }) {
       return h('div', { className: 'dsws-row' },
         h('div', { className: 'dsws-main' },
-          h('div', { className: 'dsws-name' }, skill.name),
+          h('div', { className: 'dsws-name' },
+            skill.name,
+            h('span', { className: 'dsws-state', 'data-on': checked ? 'true' : 'false' }, checked ? '已启用' : '已停用'),
+          ),
           skill.description ? h('div', { className: 'dsws-desc', title: skill.description }, skill.description) : null,
         ),
         h('button', { type: 'button', className: 'dsws-btn', onClick: () => onView?.(skill) }, '查看'),
         h('span', { className: 'dsws-tag' }, skill.scope === 'project' ? '项目' : '全局'),
-        h(Switch, {
-          checked,
+        h('button', {
+          type: 'button',
+          className: 'dsws-btn',
+          'data-tone': checked ? 'danger' : 'primary',
           disabled: busy,
-          label: `${checked ? '停用' : '启用'} ${skill.name}`,
-          onToggle: () => onToggle(skill, !checked),
-        }),
+          title: checked ? '停用此技能' : '启用此技能',
+          onClick: () => onToggle(skill, !checked),
+        }, busy ? '…' : checked ? '停用' : '启用'),
       )
     }
 
@@ -433,7 +429,7 @@ window.__ModuleLoader__.load({
 
         h('div', { className: 'dsws-card' },
           h('div', { className: 'dsws-cardtitle' }, '技能'),
-          h('div', { className: 'dsws-sub' }, '全局影响所有项目；项目只影响当前工作区。开关即时生效，无需重启。'),
+          h('div', { className: 'dsws-sub' }, '全局影响所有项目；项目只影响当前工作区。点击“启用/停用”立即生效，无需重启；技能已启用时直接对话即可，不需要再输入 /skill-on。'),
           roots.length === 0
             ? h('div', { className: 'dsws-empty' }, loading ? '正在读取技能目录…' : '没有找到技能根目录。')
             : roots.map((root) => h('div', { key: root.scope },
